@@ -20,8 +20,9 @@ import asyncio
 import logging
 import os
 import time
+from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import aiohttp
 from dotenv import load_dotenv
@@ -78,8 +79,10 @@ MAX_LONG_SHORT_RATIO = env_float("MAX_LONG_SHORT_RATIO", 1.0)
 SCAN_INTERVAL_SECONDS = env_int("SCAN_INTERVAL_SECONDS", 180)
 COOLDOWN_MINUTES = env_int("COOLDOWN_MINUTES", 60)
 EXCHANGE_FILTER = os.getenv("EXCHANGE_FILTER", "A").strip()  # A = Binance en Coinalyze
-MAX_SYMBOLS_SCAN = env_int("MAX_SYMBOLS_SCAN", 120)  # rate-limit friendly
-BATCH_SIZE = 20  # Coinalyze max symbols per call
+MAX_SYMBOLS_SCAN = env_int("MAX_SYMBOLS_SCAN", 120)  # símbolos por ciclo (se rota por todo el universo)
+# Coinalyze: 40 llamadas/min por API key y CADA SÍMBOLO de una petición cuenta como 1 llamada.
+API_CALLS_PER_MIN = max(3, env_int("API_CALLS_PER_MIN", 36))  # margen bajo el límite de 40
+BATCH_SIZE = max(1, min(20, API_CALLS_PER_MIN // 3))  # 3 lotes/min aprovechan todo el presupuesto
 
 COINALYZE_BASE = "https://api.coinalyze.net/v1"
 
@@ -88,6 +91,24 @@ _alerted: Dict[str, float] = {}  # symbol -> last alert ts
 
 
 # ================== HTTP ==================
+# Limitador de ventana deslizante: (instante, llamadas consumidas)
+_call_log: Deque[Tuple[float, int]] = deque()
+
+
+async def throttle(weight: int) -> None:
+    """Espera hasta que haya cupo. Cada símbolo de una petición consume 1 de las 40 llamadas/min."""
+    weight = max(1, min(weight, API_CALLS_PER_MIN))
+    while True:
+        now = time.monotonic()
+        while _call_log and now - _call_log[0][0] >= 61.0:
+            _call_log.popleft()
+        used = sum(w for _, w in _call_log)
+        if used + weight <= API_CALLS_PER_MIN:
+            _call_log.append((now, weight))
+            return
+        await asyncio.sleep(max(61.0 - (now - _call_log[0][0]), 0.5))
+
+
 async def cg_get(
     session: aiohttp.ClientSession,
     path: str,
@@ -96,7 +117,10 @@ async def cg_get(
     params = dict(params or {})
     params["api_key"] = COINALYZE_API_KEY
     url = f"{COINALYZE_BASE}{path}"
+    symbols_param = params.get("symbols")
+    weight = len(str(symbols_param).split(",")) if symbols_param else 1
     for attempt in range(5):
+        await throttle(weight)
         async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
             if resp.status == 429:
                 # Retry-After puede venir como decimal (ej. "52.286")
@@ -105,7 +129,9 @@ async def cg_get(
                 except (TypeError, ValueError):
                     retry = 15.0
                 retry = min(max(retry, 1.0), 90.0) + 0.5
-                logger.warning(f"Rate limit 429 en {path}, sleep {retry:.1f}s (intento {attempt + 1}/5)")
+                logger.warning(
+                    f"Rate limit 429 en {path} (peso {weight}), sleep {retry:.1f}s (intento {attempt + 1}/5)"
+                )
                 await asyncio.sleep(retry)
                 continue
             if resp.status != 200:
@@ -150,7 +176,7 @@ async def load_binance_perp_symbols(session: aiohttp.ClientSession) -> List[Dict
     symbols = list(by_base.values())
     symbols.sort(key=lambda x: x.get("base_asset") or "")
     logger.info(f"Mercados perp cargados: {len(symbols)}")
-    return symbols[:MAX_SYMBOLS_SCAN]
+    return symbols
 
 
 async def fetch_current_map(
@@ -177,7 +203,6 @@ async def fetch_current_map(
                         pass
         except Exception as e:
             logger.warning(f"{path} batch error: {e}")
-        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
@@ -218,7 +243,6 @@ async def fetch_oi_change_24h(
                     result[sym] = (c1 - c0) / c0 * 100.0
         except Exception as e:
             logger.warning(f"OI history batch error: {e}")
-        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
@@ -257,7 +281,6 @@ async def fetch_price_change_24h(
                     result[sym] = (p1, (p1 - p0) / p0 * 100.0)
         except Exception as e:
             logger.warning(f"OHLCV batch error: {e}")
-        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
@@ -292,7 +315,6 @@ async def fetch_lsr(
                         pass
         except Exception as e:
             logger.warning(f"LSR batch error: {e}")
-        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
@@ -348,37 +370,63 @@ def score_setup(
     return min(100.0, s)
 
 
+def _fr_pct(fr: float) -> float:
+    """Normaliza funding a % (misma heurística que passes_filters)."""
+    return fr * 100.0 if abs(fr) < 0.001 else fr
+
+
+_scan_offset = 0  # posición en el universo de símbolos; rota entre ciclos
+
+
 async def scan_once(session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
+    """Un ciclo de escaneo. Filtra por etapas (de más a menos selectivo) para gastar pocas llamadas."""
+    global _scan_offset
     markets = await load_binance_perp_symbols(session)
-    symbols = [m["symbol"] for m in markets]
-    base_map = {m["symbol"]: (m.get("base_asset") or m["symbol"]) for m in markets}
+    total = len(markets)
+    if total == 0:
+        return []
+    n = min(max(MAX_SYMBOLS_SCAN, 1), total)
+    start = _scan_offset % total
+    chosen = [markets[(start + i) % total] for i in range(n)]
+    _scan_offset = (start + n) % total
+    symbols = [m["symbol"] for m in chosen]
+    base_map = {m["symbol"]: (m.get("base_asset") or m["symbol"]) for m in chosen}
 
-    logger.info(f"Scaneando {len(symbols)} símbolos...")
+    logger.info(f"Scaneando {n} de {total} símbolos (desde la posición {start})...")
 
-    oi_map = await fetch_current_map(
-        session, "/open-interest", symbols, {"convert_to_usd": "true"}
-    )
+    # 1) Funding: el filtro más selectivo. Ya no se pide predicted-funding para todos.
     fr_map = await fetch_current_map(session, "/funding-rate", symbols)
-    pfr_map = await fetch_current_map(session, "/predicted-funding-rate", symbols)
+    neg = [
+        s for s in symbols
+        if fr_map.get(s) is not None and _fr_pct(fr_map[s]) < MAX_FUNDING and not in_cooldown(s)
+    ]
+    logger.info(f"Filtro funding < {MAX_FUNDING}%: {len(neg)} de {len(fr_map)} con dato")
+    if not neg:
+        return []
 
-    # Pre-filter by OI and funding to save history calls
-    candidates = []
-    for sym in symbols:
-        oi = oi_map.get(sym, 0)
-        fr = fr_map.get(sym)
-        if oi < MIN_OI_USD or fr is None:
-            continue
-        fr_n = fr * 100 if abs(fr) < 0.001 else fr
-        if fr_n >= MAX_FUNDING:
-            continue
-        candidates.append(sym)
-
-    logger.info(f"Pre-filtro OI+Funding: {len(candidates)} candidatos")
+    # 2) Open Interest solo para los que pasaron funding
+    oi_map = await fetch_current_map(session, "/open-interest", neg, {"convert_to_usd": "true"})
+    candidates = [s for s in neg if oi_map.get(s, 0) >= MIN_OI_USD]
+    logger.info(f"Filtro OI > ${MIN_OI_USD / 1e6:.0f}M: {len(candidates)} candidatos")
     if not candidates:
         return []
 
+    # 3) Históricos, uno a uno, reduciendo la lista tras cada filtro
     oi_chg_map = await fetch_oi_change_24h(session, candidates)
+    candidates = [s for s in candidates if oi_chg_map.get(s, float("-inf")) >= MIN_OI_CHANGE_24H]
+    logger.info(f"Filtro OI Δ24h > +{MIN_OI_CHANGE_24H:.0f}%: {len(candidates)}")
+    if not candidates:
+        return []
+
     price_map = await fetch_price_change_24h(session, candidates)
+    candidates = [
+        s for s in candidates
+        if s in price_map and MIN_PRICE_CHANGE_24H <= price_map[s][1] <= MAX_PRICE_CHANGE_24H
+    ]
+    logger.info(f"Filtro precio 24h: {len(candidates)}")
+    if not candidates:
+        return []
+
     lsr_map = await fetch_lsr(session, candidates)
 
     hits: List[Dict[str, Any]] = []
@@ -393,12 +441,6 @@ async def scan_once(session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
         price, price_chg = price_info
         if not passes_filters(oi, oi_chg, fr, price_chg, lsr):
             continue
-        fr_display = fr * 100 if abs(fr) < 0.001 else fr
-        pfr = pfr_map.get(sym)
-        pfr_display = None
-        if pfr is not None:
-            pfr_display = pfr * 100 if abs(pfr) < 0.001 else pfr
-        sc = score_setup(oi_chg, fr, price_chg, lsr)
         hits.append(
             {
                 "symbol": sym,
@@ -407,12 +449,21 @@ async def scan_once(session: aiohttp.ClientSession) -> List[Dict[str, Any]]:
                 "price_chg_24h": price_chg,
                 "oi_usd": oi,
                 "oi_chg_24h": oi_chg,
-                "funding": fr_display,
-                "predicted_funding": pfr_display,
+                "funding": _fr_pct(fr),
+                "predicted_funding": None,
                 "lsr": lsr,
-                "score": sc,
+                "score": score_setup(oi_chg, fr, price_chg, lsr),
             }
         )
+
+    # 4) Predicted funding solo para los que han pasado todos los filtros
+    if hits:
+        pfr_map = await fetch_current_map(
+            session, "/predicted-funding-rate", [h["symbol"] for h in hits]
+        )
+        for h in hits:
+            pfr = pfr_map.get(h["symbol"])
+            h["predicted_funding"] = _fr_pct(pfr) if pfr is not None else None
 
     # Orden: funding más negativo, luego OI change
     hits.sort(key=lambda x: (x["funding"], -x["oi_chg_24h"]))
@@ -485,7 +536,7 @@ async def main() -> None:
         f"• Funding < `{MAX_FUNDING}%`\n"
         f"• Price 24h: `{MIN_PRICE_CHANGE_24H:.0f}%` → `{MAX_PRICE_CHANGE_24H:.0f}%`\n"
         f"• L/S Ratio < `{MAX_LONG_SHORT_RATIO}`\n"
-        f"Scan cada `{SCAN_INTERVAL_SECONDS}s`",
+        f"Ciclos de {MAX_SYMBOLS_SCAN} símbolos · pausa {SCAN_INTERVAL_SECONDS}s · API máx {API_CALLS_PER_MIN} llamadas/min",
     )
 
     async with aiohttp.ClientSession() as session:
