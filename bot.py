@@ -36,6 +36,9 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+# Evita que httpx/telegram impriman la URL con el token del bot en los logs
+for _noisy in ("httpx", "httpcore", "telegram", "aiohttp"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger("coinalyze-squeeze")
 
 # ================== CONFIG ==================
