@@ -93,16 +93,23 @@ async def cg_get(
     params = dict(params or {})
     params["api_key"] = COINALYZE_API_KEY
     url = f"{COINALYZE_BASE}{path}"
-    async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-        if resp.status == 429:
-            retry = int(resp.headers.get("Retry-After", "15"))
-            logger.warning(f"Rate limit 429, sleep {retry}s")
-            await asyncio.sleep(retry)
-            return await cg_get(session, path, params)
-        if resp.status != 200:
-            text = await resp.text()
-            raise RuntimeError(f"Coinalyze {path} HTTP {resp.status}: {text[:200]}")
-        return await resp.json()
+    for attempt in range(5):
+        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            if resp.status == 429:
+                # Retry-After puede venir como decimal (ej. "52.286")
+                try:
+                    retry = float(resp.headers.get("Retry-After", "15"))
+                except (TypeError, ValueError):
+                    retry = 15.0
+                retry = min(max(retry, 1.0), 90.0) + 0.5
+                logger.warning(f"Rate limit 429 en {path}, sleep {retry:.1f}s (intento {attempt + 1}/5)")
+                await asyncio.sleep(retry)
+                continue
+            if resp.status != 200:
+                text = await resp.text()
+                raise RuntimeError(f"Coinalyze {path} HTTP {resp.status}: {text[:200]}")
+            return await resp.json()
+    raise RuntimeError(f"Coinalyze {path}: rate limit persistente tras 5 intentos")
 
 
 def chunks(lst: List[str], n: int) -> List[List[str]]:
@@ -167,7 +174,7 @@ async def fetch_current_map(
                         pass
         except Exception as e:
             logger.warning(f"{path} batch error: {e}")
-        await asyncio.sleep(0.35)  # respect 40/min
+        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
@@ -208,7 +215,7 @@ async def fetch_oi_change_24h(
                     result[sym] = (c1 - c0) / c0 * 100.0
         except Exception as e:
             logger.warning(f"OI history batch error: {e}")
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
@@ -247,7 +254,7 @@ async def fetch_price_change_24h(
                     result[sym] = (p1, (p1 - p0) / p0 * 100.0)
         except Exception as e:
             logger.warning(f"OHLCV batch error: {e}")
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
@@ -282,7 +289,7 @@ async def fetch_lsr(
                         pass
         except Exception as e:
             logger.warning(f"LSR batch error: {e}")
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(1.6)  # respect 40/min
     return result
 
 
